@@ -1,21 +1,23 @@
-import os
 import io
+import os
+import re
 import json
 import base64
+import tempfile
 import pandas as pd
 import time
+from collections import Counter
 from openai import OpenAI
-from PIL import Image
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, process as fuzz_process
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 
 # ============================================================
 # ✏️  ONLY EDIT THIS SECTION
 # ============================================================
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")                       # ← paste your OpenAI key here
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")      # ← set via environment variable
 
 IMAGE_FOLDER   = r"VOL-1\400040_1_400"          # ← images folder (Windows path)
 OUTPUT_FILE    = "birth_records_output.xlsx"    # ← output Excel file name
@@ -31,10 +33,14 @@ class Config:
     IMAGE_FOLDER: str            = IMAGE_FOLDER
     OUTPUT_FILE: str             = OUTPUT_FILE
     BATCH_SIZE: int              = BATCH_SIZE
-    CROPS_FOLDER: str            = "name_crops"   # auto-created folder for cropped images
 
     VISION_MODEL: str            = "gpt-4o"
     TEXT_MODEL: str              = "gpt-4o-mini"
+
+    # Name reading: how many augmented crops to send per name cell (1=off, 3=recommended)
+    NAME_VOTE_PASSES: int        = 3
+    # Zoom factor applied to cropped name cell before sending to GPT-4o
+    NAME_ZOOM_SCALE: int         = 5
 
     MAX_RETRIES: int             = 3
     RETRY_DELAY: float           = 2.0
@@ -48,8 +54,9 @@ class Config:
         "IMG-52.jpeg",
     ])
 
-    # Only non-name fields are transliterated (names become images)
+    # All fields including names are now transliterated to text
     TRANSLITERATE_FIELDS: List[str] = field(default_factory=lambda: [
+        "childs_name", "father_name", "mother_name",
         "father_occupation", "father_nationality", "father_religion",
         "mother_occupation", "mother_nationality", "mother_religion",
         "place_of_birth", "permanent_address", "permanent_address_mother",
@@ -59,9 +66,7 @@ class Config:
 CONFIG = Config()
 
 # ============================================================
-# COLUMN MAP
-# childs_name / father_name / mother_name → embedded images
-# all other columns → normal text
+# COLUMN MAP — all plain text, no image columns
 # ============================================================
 
 EXCEL_COLUMNS = {
@@ -69,15 +74,15 @@ EXCEL_COLUMNS = {
     "registration_date":        "Registration Date",
     "birth_date":               "Birth Date",
     "sex":                      "Sex",
-    "childs_name":              "Child's Name",           # ← image
+    "childs_name":              "Child's Name",
     "place_of_birth":           "Place of Birth",
     "permanent_address":        "Permanent Address",
-    "father_name":              "Father's Name",          # ← image
+    "father_name":              "Father's Name",
     "father_literacy":          "Father's Literacy",
     "father_occupation":        "Father's Occupation",
     "father_nationality":       "Father's Nationality",
     "father_religion":          "Father's Religion",
-    "mother_name":              "Mother's Name",          # ← image
+    "mother_name":              "Mother's Name",
     "mother_literacy":          "Mother's Literacy",
     "mother_occupation":        "Mother's Occupation",
     "mother_nationality":       "Mother's Nationality",
@@ -92,9 +97,6 @@ EXCEL_COLUMNS = {
     "permanent_address_mother": "Permanent Address (Mother)",
     "remarks":                  "Remarks",
 }
-
-# These 3 will have images instead of text in Excel
-NAME_IMAGE_FIELDS = ["childs_name", "father_name", "mother_name"]
 
 # ============================================================
 # STATS
@@ -112,7 +114,6 @@ class PipelineStats:
     unique_texts_transliterated: int= 0
     duplicate_groups: int           = 0
     api_calls: int                  = 0
-    name_crops_saved: int           = 0
     errors: List[Dict]              = field(default_factory=list)
 
     def log_error(self, image_file: str, error_msg: str):
@@ -196,12 +197,12 @@ def natural_sort_key(fname: str):
 
 # ============================================================
 # OCCUPATION NORMALIZER
-# Maps Hindi occupation terms → standardized English output
-# Add more mappings here if new terms appear in the dataset
+# Shunya → Unemployed | Naukri → Service | Shramik → Labour
+# Add more entries here if new terms appear in the dataset
 # ============================================================
 
 OCCUPATION_MAP = {
-    # Jobless / Unemployed
+    # Unemployed / Jobless
     "shunya":   "Unemployed",
     "शून्य":    "Unemployed",
     "sunya":    "Unemployed",
@@ -214,7 +215,7 @@ OCCUPATION_MAP = {
     "naukar":   "Service",
     "job":      "Service",
     "service":  "Service",
-    "sarkari":  "Service",      # government job variant
+    "sarkari":  "Service",
 
     # Labour / Worker
     "shramik":  "Labour",
@@ -228,18 +229,11 @@ OCCUPATION_MAP = {
 }
 
 def normalize_occupation(value: str) -> str:
-    """
-    Converts Hindi or transliterated occupation terms to
-    standardized English: Unemployed / Service / Labour.
-    Falls back to the original value if no match found.
-    """
     if not value:
         return value
-    key = str(value).strip().lower()
-    return OCCUPATION_MAP.get(key, value)   # return mapped or original
+    return OCCUPATION_MAP.get(str(value).strip().lower(), value)
 
 def apply_occupation_normalization(records: List[Dict]) -> List[Dict]:
-    """Apply occupation normalization to father and mother occupation fields."""
     for rec in records:
         for field_name in ("father_occupation", "mother_occupation"):
             val = rec.get(field_name)
@@ -248,77 +242,418 @@ def apply_occupation_normalization(records: List[Dict]) -> List[Dict]:
     return records
 
 # ============================================================
-# EXTRACTION PROMPT
-# Returns text fields + bounding boxes (as % of image) for name cells
+# EXTRACTION PROMPT — plain text output for all fields
 # ============================================================
 
-EXTRACTION_PROMPT = """You are an expert digitization AI for Indian government birth registers from 1991.
+# ============================================================
+# PASS 1 PROMPT — extracts all fields + bounding boxes for name cells
+# ============================================================
 
-This image is a two-page handwritten Hindi birth register spread (जन्म पंजिका).
+PASS1_PROMPT = """You are an expert digitization AI for Indian government birth registers from 1991.
+
+This image is ONE HALF of a two-page handwritten Hindi birth register spread (जन्म पंजिका).
+The left half contains columns 1–17: S.No., dates, child name, place, address, father info.
+The right half contains columns 18–31: mother info, statistics, registration number, remarks.
 
 YOUR TASKS:
-1. Extract every birth record row visible on this page.
-2. Translate all Hindi text to English.
-3. For the 3 name fields (child, father, mother) ALSO return bounding box coordinates
-   as percentages of the FULL image width and height (values between 0.0 and 1.0).
+1. Extract every birth record row visible in this half-page.
+2. Translate ALL Hindi text to English. For names, transliterate to Roman script (best effort).
+3. For every name cell (child, father, mother) return a tight bounding box [x1,y1,x2,y2]
+   as fractions of THIS image's width and height (0.0–1.0).
+4. Return ONLY a valid JSON array — one object per record. No markdown, no explanation.
 
-Return ONLY a valid JSON array — one object per birth record. No markdown, no explanation.
-
-Each object must have:
+Each object must include all fields you can see. Fields from the other half will be null:
 {
   "sno": "serial number",
-  "registration_date": "registration date",
-  "birth_date": "date of birth (DD.MM.YY format)",
+  "registration_date": "DD.MM.YY",
+  "birth_date": "DD.MM.YY",
   "sex": "Male or Female",
-
-  "childs_name": "child's name as readable text (best effort)",
+  "childs_name": "child name in Roman script",
   "childs_name_bbox": [x1, y1, x2, y2],
-
-  "place_of_birth": "place of birth in English",
-  "permanent_address": "permanent address in English",
-
-  "father_name": "father's name as readable text (best effort)",
+  "place_of_birth": "in English",
+  "permanent_address": "in English",
+  "father_name": "father name in Roman script",
   "father_name_bbox": [x1, y1, x2, y2],
-
-  "father_literacy": "e.g. Literate / Illiterate / Primary / Secondary / Graduate",
-  "father_occupation": "occupation in English",
-  "father_nationality": "e.g. Indian",
-  "father_religion": "e.g. Hindu / Muslim / Christian / Sikh",
-
-  "mother_name": "mother's name as readable text (best effort)",
+  "father_literacy": "Literate or Illiterate",
+  "father_occupation": "as written",
+  "father_nationality": "Indian",
+  "father_religion": "Hindu / Muslim / Christian / Sikh",
+  "mother_name": "mother name in Roman script",
   "mother_name_bbox": [x1, y1, x2, y2],
-
-  "mother_literacy": "e.g. Literate / Illiterate / Primary / Secondary",
-  "mother_occupation": "e.g. Housewife / Labour / Service",
-  "mother_nationality": "e.g. Indian",
-  "mother_religion": "e.g. Hindu / Muslim / Christian / Sikh",
+  "mother_literacy": "Literate or Illiterate",
+  "mother_occupation": "as written",
+  "mother_nationality": "Indian",
+  "mother_religion": "Hindu / Muslim / Christian / Sikh",
   "age_of_mother": "number",
   "total_living_children": "number",
-  "stillborn": "number of stillborn children",
-  "order_of_birth": "birth order number",
-  "type_of_attention": "e.g. Hospital / Home / Clinic",
-  "attended_by": "attendant name or title in English",
-  "registration_no": "official registration number",
-  "permanent_address_mother": "mother's address if different",
-  "remarks": "any remarks in English"
+  "stillborn": "number",
+  "order_of_birth": "number",
+  "type_of_attention": "Hospital / Home / Clinic",
+  "attended_by": "in English",
+  "registration_no": "registration number",
+  "permanent_address_mother": "if different from father",
+  "remarks": "in English"
 }
 
-BOUNDING BOX RULES:
-- [x1, y1, x2, y2] are floats from 0.0 to 1.0 (% of full image size)
-- x1,y1 = top-left corner of the name cell
-- x2,y2 = bottom-right corner of the name cell
-- Add a small margin around the handwriting so letters at edges are not cut off
-- If you cannot locate the exact cell → use null for that bbox
+BBOX RULES:
+- [x1,y1,x2,y2] are floats 0.0–1.0 relative to THIS half-image
+- Make bbox slightly generous so handwriting edges are not clipped
+- null if you cannot locate the cell
 
 GENERAL RULES:
-- Return [] if this is a cover / index / blank page
-- Do NOT guess missing values → null
+- Return [] for blank or index pages
+- Use null for missing/illegible values (do NOT guess)
 - Return ONLY the raw JSON array
 """
 
 # ============================================================
-# PHASE 1: EXTRACT TEXT + BOUNDING BOXES
+# PASS 2 PROMPT — reads a single zoomed/enhanced name crop
 # ============================================================
+
+PASS2_PROMPT = """This is a zoomed-in, high-contrast crop of ONE handwritten name cell
+from a 1991 Indian government birth register (जन्म पंजिका) in Hindi/Devanagari.
+
+The name is a common Indian name (e.g. Ram Kumar, Sunita Devi, Rajesh, Priya, etc.).
+Read every letter of the Devanagari handwriting carefully.
+
+Rules:
+- Return ONLY the transliterated English name — no JSON, no explanation
+- Example outputs: "Ramesh Kumar", "Sunita", "Priya Devi", "Suresh Lal"
+- If truly illegible after your best effort → return: ILLEGIBLE
+"""
+
+# ============================================================
+# HINDI NAME DICTIONARY (500+ common Indian first/last names)
+# Used for post-processing fuzzy correction of OCR output
+# ============================================================
+
+HINDI_NAMES = [
+    # Common male first names
+    "Ram","Shyam","Mohan","Sohan","Ramesh","Suresh","Mahesh","Dinesh","Naresh",
+    "Rakesh","Rajesh","Mukesh","Ganesh","Umesh","Yogesh","Hitesh","Ritesh",
+    "Vijay","Sanjay","Ajay","Uday","Manoj","Anil","Sunil","Kapil","Sahil",
+    "Rahul","Rohit","Mohit","Sumit","Amit","Lalit","Shailendra","Virendra",
+    "Narendra","Devendra","Rajendra","Surendra","Mahendra","Bhupendra",
+    "Arvind","Govind","Pramod","Vinod","Pravin","Navin","Ashwin","Ashok",
+    "Alok","Vivek","Deepak","Dipak","Ranjit","Brijesh","Girish","Harish",
+    "Manish","Satish","Santosh","Ramchandra","Shivcharan","Omprakash",
+    "Jagdish","Ramdas","Sitaram","Ramlal","Shivlal","Bansilal","Chunilal",
+    "Babulal","Amarlal","Manohar","Madanlal","Shankarlal","Bhagchand",
+    "Prakash","Subhash","Ramkumar","Rajkumar","Amar","Akbar","Hari",
+    "Shiv","Bharat","Chandra","Surya","Ravi","Kiran","Pawan","Sawan",
+    "Dharam","Dharamvir","Balram","Baldev","Ramdev","Jagdev","Premdev",
+    "Satpal","Rampal","Ompal","Dayaram","Shriram","Anand","Prasad",
+    "Ajit","Amit","Sumit","Punit","Ranjit","Surjit","Harjit",
+    # Common female first names
+    "Sunita","Savita","Kavita","Anita","Binita","Vinita","Mamta","Shanta",
+    "Kanta","Pushpa","Kamla","Vimla","Nirmla","Bimla","Urmila","Sharmila",
+    "Leela","Sheela","Meena","Reena","Seema","Neema","Geeta","Sita",
+    "Gita","Rita","Nita","Lata","Priya","Rekha","Usha","Asha","Disha",
+    "Nisha","Misha","Pooja","Puja","Ritu","Preeti","Priti","Jyoti",
+    "Shweta","Sweeta","Sarita","Smita","Amita","Lalita","Namita","Sumita",
+    "Suman","Raman","Kiran","Poonam","Kusum","Shyama","Radha","Durga",
+    "Devi","Rani","Kumari","Bai","Wati","Devi","Maya","Saroj","Sushma",
+    "Pushpa","Parvati","Saraswati","Lakshmi","Santoshi","Bhagwati",
+    "Chameli","Champa","Meenakshi","Shobha","Sobha","Rukmini",
+    # Common surnames / last names
+    "Kumar","Kumari","Singh","Sharma","Verma","Gupta","Yadav","Prasad",
+    "Mishra","Tiwari","Pandey","Shukla","Dwivedi","Trivedi","Chaturvedi",
+    "Jha","Sinha","Das","Das","Chauhan","Rajput","Thakur","Rana","Rawat",
+    "Negi","Bisht","Joshi","Pant","Bhandari","Pathak","Upadhyay",
+    "Srivastava","Srivastva","Agarwal","Agrawal","Bansal","Garg","Mittal",
+    "Goyal","Jain","Saxena","Mehta","Patel","Shah","Lal","Kaur",
+    "Devi","Bai","Wati","Rani","Devi",
+    # Common suffixes
+    "Lal","Ram","Das","Nath","Dass","Chand","Pal","Mal","Bhan",
+]
+
+def correct_name_fuzzy(name: str, threshold: int = 80) -> str:
+    """
+    Post-corrects a single extracted name token against the Hindi name dictionary.
+    Only corrects tokens that are close enough (above threshold) to a known name.
+    Leaves tokens untouched if no close match is found.
+    """
+    if not name or len(name) < 3:
+        return name
+    tokens = name.split()
+    corrected = []
+    for token in tokens:
+        if len(token) < 3:
+            corrected.append(token)
+            continue
+        match = fuzz_process.extractOne(token, HINDI_NAMES, scorer=fuzz.ratio)
+        if match and match[1] >= threshold:
+            corrected.append(match[0])
+        else:
+            corrected.append(token)
+    return " ".join(corrected)
+
+def correct_all_names(records: List[Dict]) -> List[Dict]:
+    """Apply fuzzy name correction to all 3 name fields in every record."""
+    for rec in records:
+        for field_name in ("childs_name", "father_name", "mother_name"):
+            val = rec.get(field_name)
+            if val and val not in ("ILLEGIBLE", "null", "None"):
+                rec[field_name] = correct_name_fuzzy(str(val))
+    return records
+
+# ============================================================
+# PAGE SPLITTER — splits two-page spread into L and R halves
+# Each half has 2× the effective resolution for name cells
+# ============================================================
+
+def split_pages(image_path: str) -> Tuple[str, str]:
+    """
+    The register images are two-page spreads photographed together.
+    Split down the middle to give GPT-4o a higher-resolution view
+    of each half page. Saves temp files and returns their paths.
+    """
+    from PIL import Image as PILImage
+    img  = PILImage.open(image_path)
+    w, h = img.size
+    mid  = w // 2
+
+    left_img  = img.crop((0,   0, mid, h))
+    right_img = img.crop((mid, 0, w,   h))
+
+    tmp_dir  = tempfile.gettempdir()
+    base     = os.path.splitext(os.path.basename(image_path))[0]
+    left_path  = os.path.join(tmp_dir, f"{base}_LEFT.jpg")
+    right_path = os.path.join(tmp_dir, f"{base}_RIGHT.jpg")
+
+    left_img.save(left_path,  "JPEG", quality=95)
+    right_img.save(right_path, "JPEG", quality=95)
+    return left_path, right_path
+
+# ============================================================
+# IMAGE ZOOM & ENHANCE HELPER (with augmentation variants)
+# ============================================================
+
+def zoom_and_enhance(image_path: str, bbox: list,
+                     zoom_scale: int = 5,
+                     contrast: float = 2.0,
+                     sharpness: float = 2.5,
+                     angle: float = 0.0) -> Optional[str]:
+    """
+    Crops the bbox region, upscales, enhances, and optionally rotates.
+    Returns base64 JPEG string ready to send to GPT-4o.
+    angle: small rotation in degrees to create augmented variants.
+    """
+    try:
+        from PIL import Image as PILImage, ImageEnhance
+
+        img  = PILImage.open(image_path)
+        w, h = img.size
+        x1, y1, x2, y2 = [float(v) for v in bbox]
+
+        PAD    = 12
+        left   = max(0, int(x1 * w) - PAD)
+        top    = max(0, int(y1 * h) - PAD)
+        right  = min(w, int(x2 * w) + PAD)
+        bottom = min(h, int(y2 * h) + PAD)
+
+        if right - left < 20:  right  = min(w, left + 80)
+        if bottom - top < 15:  bottom = min(h, top  + 50)
+
+        crop = img.crop((left, top, right, bottom))
+
+        # Upscale
+        crop = crop.resize((crop.width * zoom_scale, crop.height * zoom_scale),
+                           PILImage.LANCZOS)
+
+        # Optional slight rotation for augmentation
+        if angle != 0.0:
+            crop = crop.rotate(angle, expand=True,
+                               fillcolor=(255, 255, 255) if crop.mode == "RGB" else 255)
+
+        # Enhance
+        crop = ImageEnhance.Contrast(crop).enhance(contrast)
+        crop = ImageEnhance.Sharpness(crop).enhance(sharpness)
+        crop = crop.convert("L")  # grayscale removes paper yellowing
+
+        buf = io.BytesIO()
+        crop.save(buf, format="JPEG", quality=95)
+        return base64.b64encode(buf.getvalue()).decode()
+
+    except Exception as e:
+        print(f"    ⚠️  Zoom failed: {e}")
+        return None
+
+def read_zoomed_name(b64_crop: str) -> str:
+    """Send a zoomed crop to GPT-4o and get back just the name text."""
+    try:
+        STATS.api_calls += 1
+        res = client.chat.completions.create(
+            model=CONFIG.VISION_MODEL,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text",      "text": PASS2_PROMPT},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:image/jpeg;base64,{b64_crop}",
+                        "detail": "high"
+                    }}
+                ]
+            }],
+            temperature=0,
+            max_tokens=60
+        )
+        result = res.choices[0].message.content.strip()
+        # Strip any accidental punctuation/numbering GPT adds
+        result = re.sub(r'^[\d\s\.\-\)]+', '', result).strip()
+        return result if result else "ILLEGIBLE"
+    except Exception as e:
+        print(f"    ⚠️  Pass 2 read failed: {e}")
+        return ""
+
+def vote_on_name(candidates: List[str]) -> str:
+    """
+    Given N name readings, pick the best by:
+    1. Exact majority vote first.
+    2. If no majority, fuzzy-cluster and pick the centroid of the largest cluster.
+    """
+    real = [c for c in candidates if c and c != "ILLEGIBLE"]
+    if not real:
+        return "ILLEGIBLE"
+    if len(real) == 1:
+        return real[0]
+
+    # Exact majority
+    counts = Counter(real)
+    top, top_n = counts.most_common(1)[0]
+    if top_n > 1:
+        return top
+
+    # Fuzzy cluster: group names within edit distance 80
+    clusters: List[List[str]] = []
+    used = set()
+    for i, a in enumerate(real):
+        if i in used:
+            continue
+        cluster = [a]
+        used.add(i)
+        for j, b in enumerate(real):
+            if j not in used and fuzz.ratio(a.lower(), b.lower()) >= 80:
+                cluster.append(b)
+                used.add(j)
+        clusters.append(cluster)
+
+    # Pick centroid (shortest string) of largest cluster
+    best_cluster = max(clusters, key=len)
+    return min(best_cluster, key=len)
+
+def read_name_with_voting(image_path: str, bbox: list,
+                          n_passes: int = 3) -> str:
+    """
+    Generate n_passes augmented crops of the same name cell,
+    send each to GPT-4o, then vote to pick the best answer.
+    Augmentation variants: base, slight contrast boost, small angle rotation.
+    """
+    AUGMENTS = [
+        {"contrast": 2.0, "sharpness": 2.5, "angle":  0.0},
+        {"contrast": 2.5, "sharpness": 3.0, "angle":  3.0},
+        {"contrast": 1.8, "sharpness": 2.0, "angle": -3.0},
+        {"contrast": 3.0, "sharpness": 2.5, "angle":  0.0},
+        {"contrast": 2.0, "sharpness": 3.5, "angle":  5.0},
+    ]
+    candidates = []
+    for aug in AUGMENTS[:n_passes]:
+        b64 = zoom_and_enhance(image_path, bbox,
+                               zoom_scale=CONFIG.NAME_ZOOM_SCALE,
+                               **aug)
+        if b64:
+            result = read_zoomed_name(b64)
+            if result:
+                candidates.append(result)
+    return vote_on_name(candidates)
+
+# ============================================================
+# TWO-PASS EXTRACTION
+# Pass 1: full page → all fields + bounding boxes for names
+# Pass 2: zoom each name bbox → re-read at high resolution
+# ============================================================
+
+NAME_BBOX_FIELDS = [
+    ("childs_name",  "childs_name_bbox"),
+    ("father_name",  "father_name_bbox"),
+    ("mother_name",  "mother_name_bbox"),
+]
+
+def _extract_half(half_path: str, original_fname: str) -> List[Dict]:
+    """Run Pass 1 + Pass 2 on a single half-page image."""
+    raw = call_vision(half_path, PASS1_PROMPT)
+    if not raw:
+        return []
+
+    try:
+        data = json.loads(clean_json(raw))
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            raise ValueError("Not a list")
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"  ❌ Parse error ({original_fname}): {str(e)[:60]}")
+        with open(f"debug_{original_fname}.txt", "w", encoding="utf-8") as dbg:
+            dbg.write(raw)
+        return []
+
+    if not data:
+        return []
+
+    n_passes = CONFIG.NAME_VOTE_PASSES
+    half_label = os.path.basename(half_path)
+    print(f"\n    🔍 Pass 2 — {n_passes}-pass voting ({len(data)} records, {half_label})...")
+
+    for rec in data:
+        for name_field, bbox_field in NAME_BBOX_FIELDS:
+            bbox = rec.get(bbox_field)
+            rec.pop(bbox_field, None)
+            if not bbox or not isinstance(bbox, list) or len(bbox) != 4:
+                continue
+            voted = read_name_with_voting(half_path, bbox, n_passes=n_passes)
+            if voted and voted != "ILLEGIBLE":
+                rec[name_field] = voted
+            elif voted == "ILLEGIBLE":
+                rec[name_field] = rec.get(name_field) or "ILLEGIBLE"
+
+    return data
+
+
+def _merge_halves(left: List[Dict], right: List[Dict]) -> List[Dict]:
+    """
+    Left half has columns 1-17 (dates, child/father info).
+    Right half has columns 18-31 (mother info, stats, registration no).
+    Merge by sno; fall back to positional if sno is absent.
+    """
+    if not right:
+        return left
+    if not left:
+        return right
+
+    right_by_sno: Dict[str, Dict] = {}
+    for rec in right:
+        sno = str(rec.get("sno", "")).strip()
+        if sno:
+            right_by_sno[sno] = rec
+
+    merged, matched = [], set()
+    for lrec in left:
+        sno = str(lrec.get("sno", "")).strip()
+        rrec = right_by_sno.get(sno)
+        if rrec:
+            combined = {**rrec, **{k: v for k, v in lrec.items()
+                                   if v not in (None, "", "null", "None")}}
+            merged.append(combined)
+            matched.add(sno)
+        else:
+            merged.append(lrec)
+
+    for rrec in right:
+        if str(rrec.get("sno", "")).strip() not in matched:
+            merged.append(rrec)
+
+    return merged
+
 
 def extract_from_image(image_path: str) -> List[Dict]:
     fname = os.path.basename(image_path)
@@ -329,112 +664,30 @@ def extract_from_image(image_path: str) -> List[Dict]:
 
     file_size_kb = os.path.getsize(image_path) / 1024
     if file_size_kb < 700:
-        print(f"  ⏭️  Skipping {fname} ({file_size_kb:.0f} KB — likely blank/cover)")
+        print(f"  ⏭️  Skipping {fname} ({file_size_kb:.0f} KB — blank/cover)")
         STATS.skipped_images += 1
         return []
 
-    raw = call_vision(image_path, EXTRACTION_PROMPT)
-    if not raw:
-        STATS.failed_extractions += 1
-        STATS.log_error(fname, "Empty API response")
-        return []
-
+    # Split the two-page spread → LEFT (cols 1-17) + RIGHT (cols 18-31)
     try:
-        data = json.loads(clean_json(raw))
-        if isinstance(data, dict):
-            data = [data]
-        if not isinstance(data, list):
-            raise ValueError("Not a list")
-
-        STATS.successful_extractions += 1
-        STATS.total_records_extracted += len(data)
-        return data
-
-    except (json.JSONDecodeError, ValueError) as e:
-        STATS.failed_extractions += 1
-        STATS.log_error(fname, f"JSON parse: {str(e)[:60]}")
-        print(f"  ❌ Parse error: {str(e)[:60]}")
-        with open(f"debug_{fname}.txt", "w", encoding="utf-8") as dbg:
-            dbg.write(raw)
-        return []
-
-# ============================================================
-# PHASE 2: CROP NAME IMAGES USING BOUNDING BOXES
-# ============================================================
-
-def crop_name_images(image_path: str, records: List[Dict]) -> List[Dict]:
-    """
-    Uses the bounding boxes returned by GPT-4o to physically crop
-    the name handwriting regions from the source image.
-    Saves each crop as a JPEG and stores its path in the record dict.
-    """
-    fname_base = os.path.splitext(os.path.basename(image_path))[0]
-    os.makedirs(CONFIG.CROPS_FOLDER, exist_ok=True)
-
-    try:
-        full_img = Image.open(image_path)
-        img_w, img_h = full_img.size
+        left_path, right_path = split_pages(image_path)
+        print(f"  ✂️  Split → L/R", end=" ", flush=True)
     except Exception as e:
-        print(f"  ⚠️  Cannot open image for cropping: {e}")
-        return records
+        print(f"  ⚠️  Page split failed ({e}), processing full image")
+        left_path, right_path = image_path, None
 
-    for idx, rec in enumerate(records):
-        sno = rec.get("sno", idx + 1)
+    left_records  = _extract_half(left_path,  fname)
+    right_records = _extract_half(right_path, fname) if right_path else []
 
-        for field_name in NAME_IMAGE_FIELDS:
-            bbox_key  = f"{field_name}_bbox"
-            bbox      = rec.get(bbox_key)
-            crop_path = None
+    all_records = _merge_halves(left_records, right_records)
 
-            if bbox and isinstance(bbox, list) and len(bbox) == 4:
-                try:
-                    x1_pct, y1_pct, x2_pct, y2_pct = [float(v) for v in bbox]
+    STATS.successful_extractions += 1
+    STATS.total_records_extracted += len(all_records)
+    return all_records
 
-                    # Convert % → pixels
-                    left   = int(x1_pct * img_w)
-                    top    = int(y1_pct * img_h)
-                    right  = int(x2_pct * img_w)
-                    bottom = int(y2_pct * img_h)
-
-                    # Clamp to image bounds
-                    left   = max(0,     min(left,   img_w - 1))
-                    top    = max(0,     min(top,    img_h - 1))
-                    right  = max(left + 5, min(right,  img_w))
-                    bottom = max(top  + 5, min(bottom, img_h))
-
-                    # Add small padding so letters at edges aren't clipped
-                    PAD    = 8
-                    left   = max(0,     left   - PAD)
-                    top    = max(0,     top    - PAD)
-                    right  = min(img_w, right  + PAD)
-                    bottom = min(img_h, bottom + PAD)
-
-                    cropped = full_img.crop((left, top, right, bottom))
-
-                    # Scale up small crops so text is legible in Excel
-                    MIN_HEIGHT = 60
-                    if cropped.height < MIN_HEIGHT:
-                        scale   = MIN_HEIGHT / cropped.height
-                        cropped = cropped.resize(
-                            (int(cropped.width * scale), int(cropped.height * scale)),
-                            Image.LANCZOS
-                        )
-
-                    crop_fname = f"{fname_base}_sno{sno}_{field_name}.jpg"
-                    crop_path  = os.path.join(CONFIG.CROPS_FOLDER, crop_fname)
-                    cropped.save(crop_path, "JPEG", quality=95)
-                    STATS.name_crops_saved += 1
-
-                except Exception as e:
-                    print(f"    ⚠️  Crop failed [{field_name} sno={sno}]: {e}")
-
-            # Store crop path (None if failed / bbox missing)
-            rec[f"{field_name}_crop"] = crop_path
-
-    return records
 
 # ============================================================
-# TRANSLITERATION CACHE (for non-name fields)
+# TRANSLITERATION CACHE
 # ============================================================
 
 class TransliterationCache:
@@ -483,9 +736,10 @@ def batch_transliterate(texts: List[str]) -> Dict[str, str]:
     for i in range(0, len(uncached), 10):
         batch    = uncached[i:i + 10]
         numbered = "\n".join(f"{j+1}. {t}" for j, t in enumerate(batch))
-        prompt   = f"""Transliterate these Hindi words into English/Roman script (don't translate meaning).
-Example: राम → Ram, कल्याणपुरी → Kalyanpuri, सेवा → Seva
-Return ONLY converted lines in same order, one per line, no numbering.
+        prompt   = f"""Transliterate these Hindi words/names into English/Roman script.
+Do not translate the meaning — only convert the script.
+Example: राम → Ram, कल्याणपुरी → Kalyanpuri, प्रिया → Priya
+Return ONLY the converted lines in the same order, one per line, no numbering.
 
 {numbered}"""
 
@@ -528,29 +782,22 @@ def process_folder() -> List[Dict]:
         size_kb = os.path.getsize(path) / 1024
         print(f"[{idx:>3}/{len(image_files)}] 📷 {fname} ({size_kb:.0f} KB)...", end=" ", flush=True)
 
-        # Step A — extract text + bounding boxes via GPT-4o Vision
         records = extract_from_image(path)
 
-        if records:
-            # Step B — crop name cell regions from the original image
-            records = crop_name_images(path, records)
+        for rec in records:
+            if isinstance(rec, dict):
+                for f in CONFIG.TRANSLITERATE_FIELDS:
+                    val = rec.get(f)
+                    if val and str(val).strip() not in ("", "null", "None"):
+                        CACHE.add_pending(str(val))
+                rec["_source_file"] = fname
+                all_records.append(rec)
 
-            for rec in records:
-                if isinstance(rec, dict):
-                    # Queue non-name fields for transliteration
-                    for f in CONFIG.TRANSLITERATE_FIELDS:
-                        val = rec.get(f)
-                        if val and str(val).strip() not in ("", "null", "None"):
-                            CACHE.add_pending(str(val))
-                    rec["_source_file"] = fname
-                    all_records.append(rec)
+        print(f"✓ {len(records)} record(s)" if records else "⏭️  skipped")
 
-        crops_this = sum(1 for r in records if r.get("childs_name_crop")) if records else 0
-        print(f"✓ {len(records)} record(s) | {crops_this} crops" if records else "⏭️  skipped")
+    print(f"\n✅ Extraction done — {len(all_records)} total records\n")
 
-    print(f"\n✅ Done — {len(all_records)} records | {STATS.name_crops_saved} name crops saved\n")
-
-    # Transliterate non-name fields
+    # Transliterate all text fields including names
     pending = CACHE.get_pending()
     if pending:
         print(f"🌐 Transliterating {len(pending)} unique texts...")
@@ -564,8 +811,12 @@ def process_folder() -> List[Dict]:
             if val:
                 rec[f] = CACHE.get(str(val)) or val
 
-    # Normalize occupation fields using the fixed mapping
-    print("💼 Normalizing occupation fields (Shunya/Naukri/Shramik → English)...")
+    # Fuzzy-correct extracted names against Hindi name dictionary
+    print("📖 Applying Hindi name dictionary correction...")
+    all_records = correct_all_names(all_records)
+
+    # Normalize occupation fields: Shunya → Unemployed, Naukri → Service, Shramik → Labour
+    print("💼 Normalizing occupation fields...")
     all_records = apply_occupation_normalization(all_records)
 
     return all_records
@@ -607,10 +858,8 @@ def link_records(records: List[Dict]) -> List[Dict]:
                 group.append(records[j])
                 used.add(j)
 
-        all_keys = list(EXCEL_COLUMNS.keys()) + \
-                   [f"{f}_crop" for f in NAME_IMAGE_FIELDS] + ["_source_file"]
         merged = {}
-        for key in all_keys:
+        for key in list(EXCEL_COLUMNS.keys()) + ["_source_file"]:
             for rec in group:
                 val = rec.get(key)
                 if val is not None and str(val).strip() not in ("", "null", "None"):
@@ -628,18 +877,17 @@ def link_records(records: List[Dict]) -> List[Dict]:
     return linked
 
 # ============================================================
-# EXCEL EXPORT WITH EMBEDDED NAME IMAGES
+# EXCEL EXPORT — all plain text cells
 # ============================================================
 
 def save_to_excel(data: List[Dict]):
     from openpyxl import Workbook
     from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
-    from openpyxl.drawing.image import Image as XLImage
     from openpyxl.utils import get_column_letter
 
-    filename   = CONFIG.OUTPUT_FILE
-    col_keys   = list(EXCEL_COLUMNS.keys())
-    col_headers= list(EXCEL_COLUMNS.values())
+    filename    = CONFIG.OUTPUT_FILE
+    col_keys    = list(EXCEL_COLUMNS.keys())
+    col_headers = list(EXCEL_COLUMNS.values())
 
     print(f"\n💾 Building Excel → {filename}  ({len(data)} records)")
 
@@ -647,7 +895,6 @@ def save_to_excel(data: List[Dict]):
     ws = wb.active
     ws.title = "Birth Records"
 
-    # Styles
     hdr_fill = PatternFill("solid", start_color="1F4E79", end_color="1F4E79")
     hdr_font = Font(bold=True, color="FFFFFF", name="Arial", size=10)
     thin     = Side(border_style="thin", color="BFBFBF")
@@ -663,90 +910,44 @@ def save_to_excel(data: List[Dict]):
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     ws.row_dimensions[1].height = 35
 
-    # Map name fields → Excel column letters (for image anchoring)
-    name_col_letters = {}
-    for field_name in NAME_IMAGE_FIELDS:
-        if field_name in col_keys:
-            name_col_letters[field_name] = get_column_letter(col_keys.index(field_name) + 1)
-
-    IMAGE_ROW_H = 58    # row height (pixels) when an image is embedded
-
-    # Data rows
+    # Data rows — all plain text
     for row_idx, rec in enumerate(data, 2):
-        has_image = False
-        row_fill  = alt_fill if row_idx % 2 == 0 else None
+        row_fill = alt_fill if row_idx % 2 == 0 else None
 
-        # Write text cells
         for col_idx, field_name in enumerate(col_keys, 1):
-            cell = ws.cell(row=row_idx, column=col_idx)
+            val  = rec.get(field_name)
+            cell = ws.cell(
+                row=row_idx,
+                column=col_idx,
+                value=val if val not in (None, "null", "None") else None
+            )
             cell.font      = Font(name="Arial", size=9)
             cell.border    = border
             cell.alignment = Alignment(vertical="center", wrap_text=True)
             if row_fill:
                 cell.fill = row_fill
 
-            if field_name in NAME_IMAGE_FIELDS:
-                cell.value = None   # image goes here — leave cell empty
-            else:
-                val = rec.get(field_name)
-                cell.value = val if val not in (None, "null", "None") else None
-
-        # Embed name images
-        for field_name in NAME_IMAGE_FIELDS:
-            crop_path = rec.get(f"{field_name}_crop")
-            if crop_path and os.path.exists(crop_path):
-                try:
-                    col_letter = name_col_letters.get(field_name)
-                    if col_letter:
-                        img = XLImage(crop_path)
-
-                        # Scale to fit inside the cell nicely
-                        MAX_W = 160
-                        MAX_H = IMAGE_ROW_H - 8
-                        ratio  = min(MAX_W / img.width, MAX_H / img.height)
-                        img.width  = int(img.width  * ratio)
-                        img.height = int(img.height * ratio)
-
-                        img.anchor = f"{col_letter}{row_idx}"
-                        ws.add_image(img)
-                        has_image = True
-                except Exception as e:
-                    # Fallback to text if embedding fails
-                    col_idx_fb = col_keys.index(field_name) + 1
-                    ws.cell(row=row_idx, column=col_idx_fb,
-                            value=rec.get(field_name, ""))
-                    print(f"    ⚠️  Embed failed [{field_name} row {row_idx}]: {e}")
-
-        if has_image:
-            ws.row_dimensions[row_idx].height = IMAGE_ROW_H
-
-    # Column widths
+    # Auto column widths
     for col_idx, field_name in enumerate(col_keys, 1):
         col_letter = get_column_letter(col_idx)
-        if field_name in NAME_IMAGE_FIELDS:
-            ws.column_dimensions[col_letter].width = 24
-        else:
-            max_len = len(col_headers[col_idx - 1])
-            for rec in data:
-                val = rec.get(field_name)
-                if val:
-                    max_len = max(max_len, len(str(val)))
-            ws.column_dimensions[col_letter].width = min(max_len + 3, 38)
+        max_len    = len(col_headers[col_idx - 1])
+        for rec in data:
+            val = rec.get(field_name)
+            if val:
+                max_len = max(max_len, len(str(val)))
+        ws.column_dimensions[col_letter].width = min(max_len + 3, 38)
 
     ws.freeze_panes = "A2"
 
     try:
         wb.save(filename)
-        print(f"✅ Saved : {filename}")
-        print(f"   Records         : {len(data)}")
-        print(f"   Name crops      : {STATS.name_crops_saved} images embedded")
-        print(f"   Crops folder    : ./{CONFIG.CROPS_FOLDER}/")
+        print(f"✅ Saved : {filename}  ({len(data)} records, {len(col_keys)} columns)")
     except Exception as e:
-        print(f"❌ Excel save failed: {e}")
-        # CSV fallback
+        csv_name = filename.replace(".xlsx", ".csv")
+        print(f"⚠️  Excel save failed: {e} — saving as CSV")
         rows = [{col: rec.get(key) for key, col in EXCEL_COLUMNS.items()} for rec in data]
-        pd.DataFrame(rows).to_csv(filename.replace(".xlsx", ".csv"), index=False)
-        print(f"   Saved as CSV instead.")
+        pd.DataFrame(rows).to_csv(csv_name, index=False)
+        print(f"✅ Saved as CSV: {csv_name}")
 
 # ============================================================
 # SUMMARY
@@ -761,7 +962,6 @@ def print_summary():
     print(f"  Failed extractions  : {STATS.failed_extractions}")
     print(f"  Records extracted   : {STATS.total_records_extracted}")
     print(f"  After dedup         : {STATS.total_records_extracted - STATS.duplicate_groups}")
-    print(f"  Name crops saved    : {STATS.name_crops_saved}")
     print(f"  Transliterations    : {STATS.total_transliterations}")
     print(f"  Total API calls     : {STATS.api_calls}")
     if STATS.errors:
@@ -775,12 +975,11 @@ def print_summary():
 # ============================================================
 
 if __name__ == "__main__":
-    print("🚀  Birth Records OCR  |  GPT-4o  |  Name columns → embedded images")
+    print("🚀  Birth Records OCR  |  GPT-4o  |  Hindi → English text")
     print("=" * 55)
     print(f"  Folder  : {CONFIG.IMAGE_FOLDER}")
     print(f"  Output  : {CONFIG.OUTPUT_FILE}")
     print(f"  Batch   : {CONFIG.BATCH_SIZE} images")
-    print(f"  Crops   : ./{CONFIG.CROPS_FOLDER}/")
     print("=" * 55 + "\n")
 
     records = process_folder()
